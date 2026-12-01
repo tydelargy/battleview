@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { checksState, prStatus, normalisePR, waitingSinceFromTimeline, timelineQuery, fetchGithub, SyncError } from '../server/providers/github.js';
+import { checksQuery, checksFromGraphql, LEAN_FIELDS, HEAVY, pool, checksState, prStatus, normalisePR, waitingSinceFromTimeline, timelineQuery, fetchGithub, SyncError } from '../server/providers/github.js';
 import { normalisePRs } from '../server/snapshot.js';
 import { watchFeed } from '../server/feedwatch.js';
 import { createApp } from '../server/server.js';
@@ -75,6 +75,10 @@ else if (args[0] === 'repo' && args[1] === 'view') process.stdout.write((cfg.rep
 else if (args[0] === 'api' && args[1] === 'graphql') {
   if (cfg.failGraphql) fail('graphql failed');
   const q = args.find((a) => a.startsWith('query=')), repository = {};
+  if (q.includes('statusCheckRollup')) {
+    for (const m of q.matchAll(/pr(\\d+): pullRequest/g)) repository['pr' + m[1]] = (cfg.checks || {})[m[1]] ?? { mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [] } } } }] } };
+    process.stdout.write(JSON.stringify({ data: { repository } })); process.exit(0);
+  }
   for (const m of q.matchAll(/pr(\\d+): pullRequest/g)) repository['pr' + m[1]] = (cfg.noTimeline || []).includes(m[1]) ? null : { timelineItems: { nodes: (cfg.timeline || {})[m[1]] || [] } };
   process.stdout.write(JSON.stringify({ data: { repository } }));
 } else if (args[0] === 'pr' && args[1] === 'list') {
@@ -100,8 +104,9 @@ test('fetchGithub: open PRs plus recently ended ones, as you, with the right gh 
   assert.equal(r.viewer, 'maya'); assert.deepEqual(r.warnings, []);
   assert.deepEqual(r.prs.map((p) => [p.id, p.status, p.mine]), [['#1', 'review_requested', true], ['#2', 'review_requested', false], ['#3', 'merged', true], ['#4', 'closed', true]], 'a PR in both lists is not duplicated');
   assert.deepEqual(r.counts, { open: 2, ended: 2 });
-  const lists = s.calls().filter((c) => c.args[0] === 'pr' && c.args[1] === 'list').map((c) => c.args);
-  assert.deepEqual(lists.map((a) => a[a.indexOf('--state') + 1]), ['open', 'merged', 'closed']);
+  const stateOf = (a) => a[a.indexOf('--state') + 1];
+  const lists = s.calls().filter((c) => c.args[0] === 'pr' && c.args[1] === 'list').map((c) => c.args).sort((a, b) => ['open', 'merged', 'closed'].indexOf(stateOf(a)) - ['open', 'merged', 'closed'].indexOf(stateOf(b)));   // asked together, so no order
+  assert.deepEqual(lists.map(stateOf), ['open', 'merged', 'closed']);
   assert.ok(lists.every((a) => a[a.indexOf('--repo') + 1] === 'o/r'));
   assert.equal(lists[1][lists[1].indexOf('--search') + 1], 'merged:>=2026-11-24', 'two days back');
   assert.equal(lists[2][lists[2].indexOf('--search') + 1], 'closed:>=2026-11-24');
@@ -310,4 +315,59 @@ test('fetchGithub: without knowing who you are, only re-reviews are looked at', 
   const r = await fetchGithub({ changes: false, repo: 'o/r', gh: s.gh, endedDays: 0 });
   assert.deepEqual([...gql(s)[0].args.find((a) => a.startsWith('query=')).matchAll(/pr(\d+): pullRequest/g)].map((m) => m[1]), ['2']);
   assert.deepEqual(r.prs.map((p) => p.waitingSince), [null, T(40)]);
+});
+
+
+/* ---------- a lean list, and checks only for the PRs that need them ---------- */
+test('the lean list leaves out what GitHub is slow to compute, and nothing else', () => {
+  assert.deepEqual(HEAVY.slice().sort(), ['mergeStateStatus', 'mergeable', 'statusCheckRollup']);
+  for (const f of HEAVY) assert.ok(!LEAN_FIELDS.includes(f));
+  for (const f of ['files', 'latestReviews', 'reviewRequests', 'headRefOid', 'reviewDecision']) assert.ok(LEAN_FIELDS.includes(f), `still asks for ${f}`);
+});
+
+test('checksQuery asks only for whole numbers; checksFromGraphql shapes the answer like gh pr list and skips what is missing', () => {
+  assert.deepEqual([...checksQuery([4, '5; drop', 6]).matchAll(/pr(\d+): pullRequest/g)].map((m) => m[1]), ['4', '6']);
+  const got = checksFromGraphql({ pr4: { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }, null] } } } }] } }, pr5: { commits: { nodes: [{ commit: { statusCheckRollup: null } }] } } }, [4, 5, 6]);
+  assert.deepEqual(got.get(4), { statusCheckRollup: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }], mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' });
+  assert.deepEqual(got.get(5), { statusCheckRollup: [], mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }, 'no checks on the commit is an empty list');
+  assert.ok(!got.has(6), 'a PR GitHub did not answer for is left alone');
+  assert.ok(!checksFromGraphql({ pr4: { timelineItems: { nodes: [] } } }, [4]).has(4), 'a reply of the wrong shape is not read as "no checks"');
+});
+
+test('fetchGithub lean: the list is light, and CI is read only for the PRs detail picks', async () => {
+  const red = { mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }] } } } }] } };
+  const s = setup({ open: [run({ number: 1 }), run({ number: 2, author: { login: 'devon' } }), run({ number: 3, author: { login: 'zed' } })], checks: { 1: red, 3: red } });
+  useEnv(s);
+  const r = await fetchGithub({ changes: false, repo: 'o/r', gh: s.gh, endedDays: 0, lean: true, detail: (p) => p.mine || p.number === 3 });
+  const list = s.calls().find((c) => c.args[0] === 'pr' && c.args[1] === 'list').args, fields = list[list.indexOf('--json') + 1].split(',');
+  for (const f of HEAVY) assert.ok(!fields.includes(f), `does not ask the list for ${f}`);
+  const q = gql(s).map((c) => c.args.find((a) => a.startsWith('query='))).find((x) => x.includes('statusCheckRollup'));
+  assert.deepEqual([...q.matchAll(/pr(\d+): pullRequest/g)].map((m) => m[1]).sort(), ['1', '3'], 'not #2: nobody tracks it');
+  assert.deepEqual(r.prs.map((p) => [p.id, p.status]), [['#1', 'ci_failing'], ['#2', 'review_requested'], ['#3', 'ci_failing']]);
+  assert.deepEqual(r.warnings, []);
+});
+
+test('fetchGithub lean: without a detail filter no checks are read, and a failed read is one warning, not an error', async () => {
+  const s = setup({ open: [run({ number: 1 })] }); useEnv(s);
+  const a = await fetchGithub({ changes: false, repo: 'o/r', gh: s.gh, endedDays: 0, lean: true });
+  assert.equal(gql(s).filter((c) => c.args.find((x) => x.startsWith('query=')).includes('statusCheckRollup')).length, 0);
+  assert.equal(a.prs.length, 1);
+  s.set({ open: [run({ number: 1 })], failGraphql: true });
+  const b = await fetchGithub({ changes: false, repo: 'o/r', gh: s.gh, endedDays: 0, lean: true, detail: () => true });
+  assert.equal(b.prs.length, 1); assert.ok(b.warnings.some((w) => /could not read checks for 1 PR/.test(w)), b.warnings.join('|'));
+});
+
+test('pool never runs more than n at once and awaits everything', async () => {
+  let live = 0, peak = 0, done = 0;
+  await pool([...Array(25).keys()], 4, async () => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, 2)); live--; done++; });
+  assert.equal(done, 25); assert.ok(peak <= 4 && peak > 1, `peak ${peak}`);
+});
+
+test('fetchGithub lean: file changes, how far behind and what the target did are read only for the PRs detail picks', async () => {
+  const s = setup({ open: [run({ number: 1 }), run({ number: 2, author: { login: 'devon' } }), run({ number: 3, author: { login: 'zed' } })] }); useEnv(s);
+  const r = await fetchGithub({ repo: 'o/r', gh: s.gh, endedDays: 0, lean: true, detail: (p) => p.number === 2 });
+  const queries = gql(s).map((c) => c.args.find((a) => a.startsWith('query='))).filter((q) => q.includes('files(first: 100)'));
+  assert.equal(queries.length, 1);
+  assert.deepEqual([...queries[0].matchAll(/pr(\d+): pullRequest/g)].map((m) => m[1]), ['2'], 'only the tracked PR');
+  assert.equal(r.prs.length, 3, 'the others are still in the feed, just without the extra detail');
 });

@@ -9,7 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ConfigStore } from './config.js';
-import { WatchStore } from './watch.js';
+import { WatchStore, trackedBy } from './watch.js';
 import { NotifyStore } from './notify.js';
 import { createApp, serveStatic } from './server.js';
 import { parseRepoRef, repoKey, fetchRepoTree, fetchPRStats, fetchGithub } from './providers/github.js';
@@ -21,7 +21,7 @@ const MAX_CITIES = 60;
 
 /** Where a hub gets its repos from: three calls (the file tree, three PR numbers, the PRs). GitHub through gh by default; the demo has its own. */
 export const ghProvider = ({ gh = 'gh', exec } = {}) => { const o = { gh, ...(exec ? { exec } : {}) }; return {
-  tree: (ref, opts = {}) => fetchRepoTree({ repo: ref, ...(opts.at ? { at: opts.at } : {}), ...o }), stats: (ref) => fetchPRStats({ repo: ref, ...o }), prs: (ref) => fetchGithub({ repo: `${ref.owner}/${ref.name}`, host: ref.host, ...o }) }; };
+  tree: (ref, opts = {}) => fetchRepoTree({ repo: ref, ...(opts.at ? { at: opts.at } : {}), ...o }), stats: (ref) => fetchPRStats({ repo: ref, ...o }), prs: (ref, opts = {}) => fetchGithub({ repo: `${ref.owner}/${ref.name}`, host: ref.host, lean: true, ...(opts.detail ? { detail: opts.detail } : {}), ...o }) }; };
 
 export function createHub({ dataDir, store = new ConfigStore({ persist: false }), gh = 'gh', exec, provider = null, now = () => Date.now(), log = () => {},
   statsTtl = 300_000, treeTtl = 3_600_000, prEvery = 120_000, idleAfter = 300_000, autoSync = true } = {}) {
@@ -121,10 +121,22 @@ export function createHub({ dataDir, store = new ConfigStore({ persist: false })
   }
 
   // ---- going into a city: its app, and its PRs, start now ----
-  async function syncPRs(id) {
-    const c = find(id), app = hub.apps.get(id); if (!c || !app) return;
-    try { const r = await source.prs(cityRepo(c)); app.city.warnings = r.warnings; app.setPRs(r.prs); }
-    catch (e) { app.city.error = String(e.message || e).split('\n')[0]; log(`${id}: PR sync failed: ${app.city.error}`); }
+  // One sync per city at a time. A request that comes in while one is running (you tracked something) runs once more when it ends,
+  // so the answer always reflects the latest choices without two `gh` storms at once.
+  const syncing = new Map(), again = new Set();
+  function syncPRs(id) {
+    const c = find(id), app = hub.apps.get(id); if (!c || !app) return Promise.resolve();
+    if (syncing.has(id)) { again.add(id); return syncing.get(id); }
+    app.city.syncing = true; app.broadcast?.();
+    const w = watchOf(id), job = (async () => {
+      try {
+        // the heavy details (checks, merge state) are only read for what you track; the rest of the feed is just the list
+        const r = await source.prs(cityRepo(c), { detail: (pr) => trackedBy(pr, w.get(), 'picked').length > 0 });
+        app.city.warnings = r.warnings; app.city.error = null; app.city.syncing = false; app.setPRs(r.prs);
+      } catch (e) { app.city.error = String(e.message || e).split('\n')[0]; log(`${id}: PR sync failed: ${app.city.error}`); }
+      finally { app.city.syncing = false; syncing.delete(id); app.broadcast?.(); if (again.delete(id)) syncPRs(id); }
+    })();
+    syncing.set(id, job); return job;
   }
   async function refreshTree(id) {
     const c = find(id), app = hub.apps.get(id); if (!c || !app) return;
@@ -136,7 +148,7 @@ export function createHub({ dataDir, store = new ConfigStore({ persist: false })
     if (!hub.apps.has(id)) {
       const tree = readTree(id) || { files: [], warnings: [] };
       const app = createApp({ store, watch: watchOf(id), notify: notifyOf(id), files: tree.files, prs: null, sampleMode: false, log });   // no feed yet: what was tracked last time shows at once, the sync replaces it
-      app.city = { id, key: repoKey(c), estimated: tree.estimated ?? true, branch: tree.branch || null, warnings: tree.warnings || [], error: null };
+      app.city = { id, key: repoKey(c), estimated: tree.estimated ?? true, branch: tree.branch || null, warnings: tree.warnings || [], error: null, syncing: false };
       app.treeAt = (at) => treeAt(id, at);
       hub.apps.set(id, app); app.start();
       if (autoSync) { syncPRs(id); if (!tree.fetchedAt || now() - tree.fetchedAt > treeTtl) refreshTree(id); }
@@ -179,7 +191,9 @@ export function createHub({ dataDir, store = new ConfigStore({ persist: false })
       if (m) {
         if (!ID.test(m[1]) || !find(m[1])) return json(res, 404, { error: 'no such city' });
         const app = enter(m[1]); req.url = m[2] + url.search;               // the city's app sees an ordinary request
-        return await app.handle(req, res);
+        await app.handle(req, res);
+        if (req.method !== 'GET' && /^\/api\/watch\//.test(m[2]) && res.statusCode === 200) syncPRs(m[1]);   // you changed what is tracked: read the details of what is newly tracked
+        return;
       }
       if (url.pathname.startsWith('/api/')) return json(res, 404, { error: 'this is the hub: cities are under /r/<id>/api/' });
       return serveStatic(res, url);

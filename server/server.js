@@ -308,6 +308,7 @@ export function createApp({ store = new ConfigStore(), watch, notify, files = []
   const filesKey = (list) => list.map((f) => `${f.path}:${f.loc}:${f.complexity ?? 0}`).join('|');
   let currentFilesKey = filesKey(app.files);
   app.setFiles = (list) => { const k = filesKey(list); if (k === currentFilesKey) return false; currentFilesKey = k; app.files = list; broadcast(); return true; };
+  app.broadcast = broadcast;
   app.refreshJira = refreshJira;
   app.snapshot = snapshot;
   app.listen = (port, host = '127.0.0.1') => new Promise((resolve, reject) => {

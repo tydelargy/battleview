@@ -194,6 +194,8 @@ function renderChips() {
     ...s.epics.map((e) => chip(e, state.filters.epic === e, () => setFilters({ epic: state.filters.epic === e ? null : e }))));
 }
 
+/** The city's first read of its PRs is still running (or failed): the lists must say so instead of claiming there is nothing. */
+const loadingMsg = (s) => (s.watch.feedCount || !s.city ? null : s.city.syncing ? 'Loading the open pull requests from GitHub\u2026' : s.city.error ? `Could not load pull requests: ${s.city.error}` : null);
 const ruleBy = (p) => (p.tracked?.by || []).filter((b) => b.kind === 'author' || b.kind === 'path');
 /** True when only watch rules, not you, put this PR on the map. */
 const viaRulesOnly = (p) => { const by = p.tracked?.by || []; return by.length > 0 && by.every((b) => b.kind === 'author' || b.kind === 'path'); };
@@ -211,8 +213,8 @@ function renderCards() {
   const s = state.snap, box = $('cards'), list = visiblePRs(), now = Date.now();
   const more = s.watch.availableTotal;
   const add = h('button', { class: 'card add', id: 'trackBtn', onclick: openTrack }, h('span', { class: 'plus' }, '+'), h('b', null, 'TRACK PRS'),
-    h('span', { class: 'm' }, more ? `${more} more open in the feed` : 'Add by link, author or path'));
-  const none = s.prs.length ? h('span', null, `Nothing matches: PRs ${describeFilters(state.filters, (x) => STATUS[x]?.label.toLowerCase() || x) || 'as filtered'}. `, h('button', { class: 'btn', id: 'clearFilters', onclick: clearFilters }, 'CLEAR FILTERS')) : s.watch.mode === 'all' ? 'No pull requests yet. Feed some in with --prs or POST /api/prs (Settings > Data).' : s.watch.feedCount ? 'Nothing tracked yet. Your own PRs are tracked automatically; add others with + TRACK PRS.' : 'No pull requests yet. Feed some in with --prs or POST /api/prs (Settings > Data).';
+    h('span', { class: 'm' }, more ? `${more} more open in the feed` : loadingMsg(s) ? 'Loading the open PRs\u2026' : 'Add by link, author or path'));
+  const none = loadingMsg(s) && !s.prs.length ? loadingMsg(s) : s.prs.length ? h('span', null, `Nothing matches: PRs ${describeFilters(state.filters, (x) => STATUS[x]?.label.toLowerCase() || x) || 'as filtered'}. `, h('button', { class: 'btn', id: 'clearFilters', onclick: clearFilters }, 'CLEAR FILTERS')) : s.watch.mode === 'all' ? 'No pull requests yet. Feed some in with --prs or POST /api/prs (Settings > Data).' : s.watch.feedCount ? 'Nothing tracked yet. Your own PRs are tracked automatically; add others with + TRACK PRS.' : 'No pull requests yet. Feed some in with --prs or POST /api/prs (Settings > Data).';
   box.replaceChildren(...(list.length ? list : [h('div', { class: 'empty' }, none)]).map((p) => {
     if (p.nodeType) return p;
     const st = STATUS[p.status];
@@ -720,7 +722,7 @@ function openTrack() {
   function renderLists() {
     const s = state.snap, w = s.watch;
     fill(modeBox, seg([['picked', 'Only what I track'], ['all', 'Everything in the feed']], w.mode, (v) => watchCall('PUT', '/api/watch/mode', { mode: v }), 'What to show'),
-      h('small', { class: 'sub' }, `${w.trackedCount} tracked of ${w.feedCount} open in the feed. Your own PRs are tracked by default; stop tracking any you do not want.`));
+      h('small', { class: 'sub' }, `${w.trackedCount} tracked of ${w.feedCount} open in the feed${loadingMsg(s) && !w.feedCount ? ' (still loading)' : ''}. Your own PRs are tracked by default; stop tracking any you do not want.`));
     fill(authorList, w.authors.map((a) => h('option', { value: a })));
     const rows = [...w.rules.map((r) => h('div', { class: 'rrow' }, h('span', { class: 'rk' }, r.type === 'author' ? 'AUTHOR' : 'PATH'), h('b', null, r.type === 'author' ? '@' + r.value : r.value),
       h('span', { class: 'sub' }, `${r.matches} open${r.files != null ? ` · ${r.files} file${r.files === 1 ? '' : 's'}` : ''}`), h('button', { class: 'btn', 'aria-label': `Remove rule ${r.value}`, onclick: () => watchCall('POST', '/api/watch/unrule', { type: r.type, value: r.value }) }, 'REMOVE'))),
@@ -734,7 +736,7 @@ function openTrack() {
         h('div', { class: 'ainfo' }, h('div', null, h('b', null, p.number != null ? `#${p.number}` : p.id), ' ', p.title), h('small', { class: 'sub' }, `@${p.author} · ${p.files} files · +${p.adds} −${p.dels} · ${p.updatedAt ? ago(p.updatedAt) : STATUS[p.status]?.label.toLowerCase()}`)),
         h('div', { class: 'act' }, h('button', { class: 'btn', onclick: () => watchCall('POST', '/api/watch/pick', { ref: p.id }) }, 'TRACK'),
           h('button', { class: 'btn', title: `Track everything @${p.author} opens`, onclick: () => watchCall('POST', '/api/watch/rule', { type: 'author', value: p.author }) }, `+ @${p.author}`)))),
-      !shown.length ? h('p', { class: 'sub' }, s.available.length ? 'Nothing matches this filter.' : 'Every open PR in the feed is already tracked.') : null,
+      !shown.length ? h('p', { class: 'sub', id: 't-empty' }, s.available.length ? 'Nothing matches this filter.' : loadingMsg(s) || 'Every open PR in the feed is already tracked.') : null,
       hits.length > shown.length ? h('p', { class: 'sub' }, `Showing ${shown.length} of ${hits.length}. Narrow the filter to see the rest.`) : null,
       w.availableTotal > s.available.length ? h('p', { class: 'sub' }, `The feed has ${w.availableTotal} untracked PRs; the list holds the ${s.available.length} most recently updated.`) : null);
   }
