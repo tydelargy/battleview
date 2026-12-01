@@ -2,7 +2,8 @@
 // spires.js (pure, tested); this file only turns them into meshes, a camera and an overlay.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { buildLayout, WORLD } from './layout.js';
+import { buildLayout, hash, WORLD } from './layout.js';
+import { groundOf } from './ground.js';
 import { planSpires, DIFF_COLORS, diffHeight } from './spires.js';
 import { ageDays, ageLift } from './filters.js';
 import { buildingFor, DEFAULT_STYLE, SHAPES, focusView } from './building.js';
@@ -11,7 +12,7 @@ import { forMaster, staleFiles } from './baseview.js';
 import { classifyChanges, anchorFor } from './changes.js';
 import { placeGhosts, ghostFiles } from './placement.js';
 
-const CX = WORLD.w / 2, CY = WORLD.h / 2;
+const CX = WORLD.w / 2, CY = WORLD.h / 2;      // the layout centres the city here, whatever its size
 const FLAG_W = { collapsed: 78, expanded: 214 }, FLAG_H = 34;
 const SVGNS = 'http://www.w3.org/2000/svg';
 const ease = (t) => 1 - Math.pow(1 - t, 3);
@@ -33,8 +34,8 @@ const rangeScale = (kind) => Math.tan((VIEWS['3d'].fov * Math.PI) / 360) / Math.
 
 /** A growable InstancedMesh with parallel metadata, so picks map back to PRs and files. */
 class Pool {
-  constructor(scene, geometry, material, { cast = false, attrs = [] } = {}) {
-    this.scene = scene; this.geometry = geometry; this.material = material; this.cast = cast; this.attrs = attrs; this.extra = [];
+  constructor(scene, geometry, material, { cast = false, attrs = [], scenery = false } = {}) {
+    this.scenery = scenery; this.scene = scene; this.geometry = geometry; this.material = material; this.cast = cast; this.attrs = attrs; this.extra = [];
     this.cap = 0; this.n = 0; this.meta = []; this.mesh = null; this.alloc(512);
   }
   alloc(cap) {
@@ -44,7 +45,7 @@ class Pool {
     const mesh = new THREE.InstancedMesh(this.geometry, this.material, cap);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.frustumCulled = false; mesh.castShadow = this.cast; mesh.receiveShadow = true; mesh.count = 0;
-    mesh.userData.pool = this;
+    mesh.userData.pool = this; mesh.userData.scenery = this.scenery;
     this.mesh = mesh; this.scene.add(mesh);
   }
   begin(expected) { if (expected > this.cap) this.alloc(Math.ceil(expected * 1.5)); this.n = 0; this.meta.length = 0; }
@@ -205,6 +206,11 @@ export function createScene(host, handlers = {}) {
   const plateMesh = new Pool(scene, unitBox, new THREE.MeshStandardMaterial({ roughness: 0.95 }));
   const uDens = { value: DEFAULT_STYLE.density }, uTex = { value: 1 };
   const buildings = new Pool(scene, unitBox.clone(), windowMaterial(uDens, uTex), { cast: true, attrs: ['aWin', 'aWin2', 'aLit'] });
+  // The ground of the city: a road bed under everything (the gaps between districts are its roads), a lawn on every piece of dead space, and trees on the lawns.
+  const roadbed = new Pool(scene, unitBox, new THREE.MeshStandardMaterial({ roughness: 1 }), { scenery: true });
+  const lawns = new Pool(scene, unitBox, new THREE.MeshStandardMaterial({ roughness: 1 }), { scenery: true });
+  const trunks = new Pool(scene, unitBox, new THREE.MeshStandardMaterial({ color: 0x4a3524, roughness: 1 }), { scenery: true });
+  const crowns = new Pool(scene, cone, new THREE.MeshStandardMaterial({ roughness: 0.9 }), { scenery: true });
   const rims = new Pool(scene, unitBox, new THREE.MeshStandardMaterial({ color: 0xffb347, roughness: 0.6, emissive: 0x3a2400 }));
   // Cyan frame on every file a path rule covers, so what you are watching stays visible even with no PR on it.
   const watchRims = new Pool(scene, unitBox, new THREE.MeshStandardMaterial({ color: 0x4cc9f0, roughness: 0.4, emissive: 0x1f7a9e }));
@@ -266,6 +272,27 @@ export function createScene(host, handlers = {}) {
       plateMesh.push(_p.set(p.x + p.w / 2 - CX, 0, p.y + p.h / 2 - CY), _s.set(p.w, hgt, p.h), _c, p);
     }
     plateMesh.end();
+    drawScenery(L);
+    if (!S.homed) { S.homed = true; flyHome(0); }      // the first time a city is drawn, frame all of it: it is as big as its files need, not a fixed box
+  }
+  /** Road bed, lawns and trees, from web/ground.js (which holds the layering rules). Nothing here is pickable or casts a shadow. */
+  function drawScenery(L) {
+    const W = L.world, ext = Math.max(W.w, W.h), G = groundOf(L), at = (b) => _p.set(b.x - CX, b.z, b.y - CY);
+    roadbed.begin(1); roadbed.push(at(G.roadbed), _s.set(G.roadbed.w, G.roadbed.h, G.roadbed.d), _c.setHSL(0.6, 0.27, 0.115), null); roadbed.end();
+    lawns.begin(G.lawns.length);
+    for (const q of G.lawns) { if (q.plaza) _c.setHSL(0.09, 0.07, 0.24); else _c.setHSL(0.33 + ((hash(q.key) % 100) / 100) * 0.05, 0.38, 0.13 + 0.012 * Math.min(q.depth, 4)); lawns.push(at(q), _s.set(q.w, q.h, q.d), _c, q); }
+    lawns.end();
+    trunks.begin(G.trees.length); crowns.begin(G.trees.length);
+    for (const t of G.trees) {
+      trunks.push(at(t), _s.set(t.tw, t.height * 0.35, t.tw), _c.setHSL(0.075, 0.38, 0.22), null);
+      crowns.push(_p.set(t.x - CX, t.z + t.height * 0.3, t.y - CY), _s.set(t.height * 0.32, t.height * 0.75, t.height * 0.32), _c.setHSL(0.27 + 0.1 * t.r1, 0.42, 0.2 + 0.1 * t.r2), null);   // the crown starts inside the trunk's top: its base faces down, the trunk's top faces up
+    }
+    trunks.end(); crowns.end();
+    // the sun's shadow box, the ground and the home view follow the city's real size
+    const s = Math.max(1, ext / 1000);
+    Object.assign(sun.shadow.camera, { left: -640 * s, right: 640 * s, top: 640 * s, bottom: -640 * s, far: 1600 * s }); sun.shadow.camera.updateProjectionMatrix?.();
+    sun.position.set(-380 * s, 620 * s, 260 * s);
+    const g = Math.max(1, (ext + 2400) / 6000); ground.scale.set(g, g, 1);
   }
   /**
    * The layout to show: the map with every tracked PR's new and moved-to files already in it (flagged `ghost`; they are drawn as empty
@@ -676,7 +703,7 @@ export function createScene(host, handlers = {}) {
     controls.minDistance = 1; controls.maxDistance = 60000;       // wide open while flying between very different distances
     S.tween = { t0: performance.now(), dur: ms, fromPos: camera.position.clone(), fromTarget: controls.target.clone(), toTarget, toPos, fromFov: camera.fov, toFov: v.fov, view };
   }
-  const homeRadius = () => Math.hypot(WORLD.w, WORLD.h) * 0.3;
+  const homeRadius = () => { const w = (S.layout || S.baseLayout)?.world || WORLD; return Math.hypot(w.w, w.h) * 0.3; };
   function flyHome(ms) { flyTo(CX, CY, 4, homeRadius(), S.opts.view, ms); }
   function flyToPR(id) {
     // everywhere the PR stands: its columns on existing buildings and the lots (or districts) of its new files

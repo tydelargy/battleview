@@ -485,7 +485,7 @@ function openKey() {
     h('div', { class: 'mhead' }, h('h2', null, 'KEY'), h('button', { class: 'btn', onclick: closeModal }, 'CLOSE')),
     h('div', { class: 'mpane keyp' },
       h('h3', null, 'THE MAP (from your files)'),
-      h('ul', null, h('li', null, 'Each building is a file. Footprint is its lines of code, height is its complexity.'), h('li', null, 'Plates are folders; colour is the top-level package.'), h('li', null, 'The layout is a pure function of the file list, so the map never reshuffles.')),
+      h('ul', null, h('li', null, 'Each building is a file. Footprint is its lines of code (the same scale for the whole city, never thinner than 1 to 1.6), height is its complexity.'), h('li', null, 'Plates are folders: sub-folders first, then files, each in name order. Colour is the neighbourhood: a folder takes a tint near its parent\u2019s.'), h('li', null, 'Wide roads separate the top-level districts and narrower ones the folders inside them. Space a folder does not use is parkland, so the city is as big as it needs to be and not always a rectangle.'), h('li', null, 'The layout is a pure function of the file list, so the map never reshuffles.')),
       h('h3', null, 'TOPPERS (one per PR per file)'),
       h('ul', null,
         h('li', null, h('b', null, 'Width'), ` = the share of the file the PR changes: lines changed divided by the file's lines, at least ${Math.round(MIN_COVER * 100)}% so small edits show. Two PRs on one file split the roof.`),

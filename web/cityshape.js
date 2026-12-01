@@ -42,7 +42,7 @@ export function cityBoxes(files, { maxFiles = 350, style = SHAPE_STYLE, maxBoxes
   if (!clean.length) return { boxes: [], extent: EXTENT, count: 0, dropped: 0 };
   // the biggest files, ties broken by path so the choice never depends on the order they arrived in
   const kept = clean.length > maxFiles ? clean.sort((a, b) => b.loc - a.loc || (a.path < b.path ? -1 : 1)).slice(0, Math.max(1, maxFiles)) : clean;
-  const layout = buildLayout(kept), k = 1 / WORLD.w, cx = WORLD.w / 2, cy = WORLD.h / 2, hx = EXTENT.w / 2, hz = EXTENT.d / 2;
+  const layout = buildLayout(kept, WORLD, { spacing: 0.35 }), k = Math.min(1 / layout.world.w, EXTENT.d / layout.world.h), cx = WORLD.w / 2, cy = WORLD.h / 2, hx = EXTENT.w / 2, hz = EXTENT.d / 2;
   const boxes = []; let dropped = 0;
   for (const leaf of [...layout.leaves].sort((a, b) => b.r.w * b.r.h - a.r.w * a.r.h || (a.path < b.path ? -1 : 1))) {      // biggest buildings first, so a cap on boxes only loses the smallest
     const b = buildingFor(leaf, style, { gear: false }), top = Math.max(...b.parts.map((p) => p.z + p.h)) * k, f = top > 0 ? soften(top) / top : 1;   // one factor per building: its silhouette stays itself
