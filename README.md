@@ -257,7 +257,7 @@ Notes: it is one repository per feed. It binds to localhost and has no login, so
 
 ![Opt-in tracking: the WATCHING pill, cyan rims on watched files, and a rule tag on each card](docs/screenshots/tracking.png)
 
-The feed is the pool of everything open; the map only draws what you track, so a busy monorepo stays readable. Your own PRs (Settings > Display > Identity) are always tracked. Everything else is opt-in, from **+ TRACK PRS** at the end of the PR tray:
+The feed is the pool of everything open; the map only draws what you track, so a busy monorepo stays readable. Your own PRs (Settings > Display > Identity) are tracked by default, and you can stop tracking any of them from its panel. Everything else is opt-in, from **+ TRACK PRS** at the end of the PR tray:
 
 * **By link.** Paste a PR URL, `#123` or a number. If the PR is not in the feed yet, it is tracked as soon as it shows up.
 * **By author.** "Track everything maya opens", from the list or a rule.

@@ -681,7 +681,7 @@ const ago = (iso) => {
   const m = Math.max(0, Math.round((Date.now() - t) / 60000));
   return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 2880 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 };
-const WHY = { mine: () => 'It is yours, so it is always tracked.', pick: () => 'You are tracking it.', all: () => 'Tracking everything in the feed.', author: (b) => `Author rule: everything by @${b.value}.`, path: (b) => `Path rule ${b.value} (touches ${b.file.split('/').pop()}).` };
+const WHY = { mine: () => 'It is yours, so it is tracked by default. Stop tracking it to take it off the map.', pick: () => 'You are tracking it.', all: () => 'Tracking everything in the feed.', author: (b) => `Author rule: everything by @${b.value}.`, path: (b) => `Path rule ${b.value} (touches ${b.file.split('/').pop()}).` };
 async function watchCall(method, path, body) {
   const r = await api.send(method, path, body);
   if (!r.ok) toast(r.error || 'Could not update tracking');
@@ -694,10 +694,10 @@ function trackingBlock(pr) {
   if (pr.ended) return h('div', { class: 'blk' }, h('h3', null, 'TRACKING'),
     h('p', { class: 'sub' }, pr.endedInferred ? 'This PR left the feed, so it was merged or closed. It stays here until you dismiss it.' : `This PR is ${pr.status}. It stays here until you dismiss it.`),
     h('div', { class: 'act' }, h('button', { class: 'btn', id: 'dismissBtn', onclick: () => dismissPR(pr) }, 'DISMISS')));
-  const by = pr.tracked?.by || [], onlyMine = by.length > 0 && by.every((b) => b.kind === 'mine');
+  const by = pr.tracked?.by || [];
   return h('div', { class: 'blk' }, h('h3', null, 'TRACKING'),
     by.map((b) => h('p', { class: 'sub' }, WHY[b.kind](b))),
-    onlyMine ? null : h('div', { class: 'act' }, h('button', { class: 'btn', id: 'untrackBtn', onclick: async () => { selectPR(null); await watchCall('POST', '/api/watch/unpick', { id: pr.id }); toast(`Stopped tracking ${pr.id}`); } }, 'STOP TRACKING')));
+    h('div', { class: 'act' }, h('button', { class: 'btn', id: 'untrackBtn', onclick: async () => { selectPR(null); await watchCall('POST', '/api/watch/unpick', { id: pr.id }); toast(`Stopped tracking ${pr.id}`); } }, 'STOP TRACKING')));
 }
 
 function openTrack() {
@@ -720,7 +720,7 @@ function openTrack() {
   function renderLists() {
     const s = state.snap, w = s.watch;
     fill(modeBox, seg([['picked', 'Only what I track'], ['all', 'Everything in the feed']], w.mode, (v) => watchCall('PUT', '/api/watch/mode', { mode: v }), 'What to show'),
-      h('small', { class: 'sub' }, `${w.trackedCount} tracked of ${w.feedCount} open in the feed. Your own PRs are always tracked.`));
+      h('small', { class: 'sub' }, `${w.trackedCount} tracked of ${w.feedCount} open in the feed. Your own PRs are tracked by default; stop tracking any you do not want.`));
     fill(authorList, w.authors.map((a) => h('option', { value: a })));
     const rows = [...w.rules.map((r) => h('div', { class: 'rrow' }, h('span', { class: 'rk' }, r.type === 'author' ? 'AUTHOR' : 'PATH'), h('b', null, r.type === 'author' ? '@' + r.value : r.value),
       h('span', { class: 'sub' }, `${r.matches} open${r.files != null ? ` · ${r.files} file${r.files === 1 ? '' : 's'}` : ''}`), h('button', { class: 'btn', 'aria-label': `Remove rule ${r.value}`, onclick: () => watchCall('POST', '/api/watch/unrule', { type: r.type, value: r.value }) }, 'REMOVE'))),
