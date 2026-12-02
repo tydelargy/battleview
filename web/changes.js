@@ -35,8 +35,8 @@ export const folderOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/'))
 export function anchorFor(layout, path) {
   const dir = folderOf(path); let best = null;
   for (const p of layout.plates || []) if (dir === p.path || dir.startsWith(p.path + '/')) if (!best || p.path.length > best.path.length) best = p;
-  const w = layout.world || { w: 1000, h: 640 };
-  return best ? { x: best.x + best.w / 2, y: best.y + best.h / 2, plate: best } : { x: w.w / 2, y: w.h / 2, plate: null };
+  const w = layout.world || { x: 0, y: 0, w: 1000, h: 640 };
+  return best ? { x: best.x + best.w / 2, y: best.y + best.h / 2, plate: best } : { x: (w.x || 0) + w.w / 2, y: (w.y || 0) + w.h / 2, plate: null };
 }
 
 /**

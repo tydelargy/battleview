@@ -16,13 +16,14 @@ const repo = (line.match(/repos\\/([^/\\s]+\\/[^/\\s?]+)/) || line.match(/--repo
 const files = (n) => { const dirs = ['src/api', 'src/ui', 'lib/core', 'docs', 'tools', 'test']; return Array.from({ length: n }, (_, i) => ({ path: dirs[i % dirs.length] + '/file' + i + '.ts', type: 'blob', size: 600 + ((i * 7919) % 9000) })); };
 const sizes = { 'org/alpha': 70, 'org/beta': 45, 'org/gamma': 90, 'org/delta': 30, 'org/epsilon': 55 };
 if (/^api user/.test(line)) process.stdout.write('maya\\n');
-else if (/^api graphql/.test(line)) { const nums = [...line.matchAll(/pr(\\d+):/g)].map((m) => m[1]); const r = {}; for (const n of nums) r['pr' + n] = { timelineItems: { nodes: [] } }; process.stdout.write(JSON.stringify({ data: { repository: r } })); }
+else if (/^api graphql/.test(line)) { const nums = [...line.matchAll(/pr(\\d+):/g)].map((m) => m[1]); const r = {}; for (const n of nums) r['pr' + n] = /statusCheckRollup/.test(line) ? { mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: n === '1' ? [{ __typename: 'CheckRun', conclusion: 'FAILURE', status: 'COMPLETED' }] : [] } } } }] } } : { timelineItems: { nodes: [] } }; process.stdout.write(JSON.stringify({ data: { repository: r } })); }
 else if (/^api repos\\/[^/]+\\/[^/\\s]+ --jq/.test(line)) { if (repo === 'org/ghost') { process.stderr.write('HTTP 404: Not Found'); process.exit(1); } process.stdout.write(JSON.stringify({ default_branch: 'main', private: false })); }
 else if (/git\\/trees\\//.test(line)) process.stdout.write(JSON.stringify({ truncated: false, tree: files(sizes[repo] || 40) }));
 else if (/^pr list/.test(line)) {
   const open = /--state open/.test(line), pr = (n, who, o = {}) => ({ number: n, title: 'Change ' + n, author: { login: who }, isDraft: false, reviewDecision: '', statusCheckRollup: [], reviewRequests: [], latestReviews: [], headRefOid: 'sha' + n, headRefName: 'b' + n, createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-20T00:00:00Z', url: 'https://github.com/' + repo + '/pull/' + n, files: [{ path: 'src/api/file0.ts', additions: 12, deletions: 3 }], ...o });
   const all = { 'org/alpha': [pr(1, 'maya', { statusCheckRollup: [{ conclusion: 'FAILURE', status: 'COMPLETED' }] }), pr(2, 'devon', { reviewRequests: [{ login: 'maya' }] }), pr(3, 'ines')], 'org/beta': [pr(7, 'maya')], 'org/gamma': [pr(9, 'kofi', { reviewRequests: [{ login: 'maya' }] })] };
-  process.stdout.write(JSON.stringify(open ? (all[repo] || []) : []));
+  const out = open ? (all[repo] || []) : []; if (!/statusCheckRollup/.test(line)) for (const p of out) { delete p.statusCheckRollup; delete p.mergeable; delete p.mergeStateStatus; }   // a lean list, as GitHub gives it: checks come from the batched query
+  process.stdout.write(JSON.stringify(out));
 } else { process.stderr.write('unexpected: ' + line); process.exit(1); }
 `);
 fs.chmodSync(fake, 0o755);

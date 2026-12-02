@@ -192,6 +192,16 @@ try {
     await openTrack(); assert.ok(await row(103).count(), 'it is offered again'); await closeDialog();
   });
 
+  await step('your own PR can be untracked too, and tracked again from the list', async () => {
+    await page.click('.card[data-id="#101"]');
+    assert.match(await page.textContent('#focus'), /It is yours, so it is tracked by default/);
+    await page.click('#untrackBtn');
+    await expectLive(['#102', '#104', '#105', '#106', '#107', '#109'], 'after untracking my own PR');
+    await openTrack(); assert.ok(await row(101).count(), 'it is offered again'); await closeDialog();
+    await page.evaluate(() => fetch('/api/watch/pick', { method: 'POST', headers: { 'X-Battlemap': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ ref: '#101' }) }));
+    await expectLive(['#101', '#102', '#104', '#105', '#106', '#107', '#109'], 'after tracking it again');
+  });
+
   await step('PRs that merge, close or leave the feed stay as ended cards; old merges are not dragged in', async () => {
     const f = F0.filter((p) => p.id !== '#105').map((p) => (p.id === '#102' ? { ...p, status: 'merged' } : p));
     writeFeed([...f, pr(107, 'maya', ['apps/api/routes/users.ts']), pr(108, 'zed', ['apps/api/routes/orders.ts']),

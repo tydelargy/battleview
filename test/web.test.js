@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildLayout, WORLD } from '../web/layout.js';
+import { buildLayout, WORLD, MAX_ASPECT } from '../web/layout.js';
 import { diffHeight, SCALES, placeColumns, columnParts, planSpires } from '../web/spires.js';
 import { sampleFiles } from '../server/sample.js';
 import { normalisePRs } from '../server/snapshot.js';
@@ -10,9 +10,11 @@ const files = sampleFiles();
 const L = buildLayout(files);
 const overlap = (a, b) => a.x < b.x + b.w - 1e-6 && b.x < a.x + a.w - 1e-6 && a.y < b.y + b.h - 1e-6 && b.y < a.y + a.h - 1e-6;
 
-test('layout: every file placed, inside the world, no overlaps', () => {
+const inCity = (lay, l) => l.x >= lay.world.x - 1e-6 && l.y >= lay.world.y - 1e-6 && l.x + l.w <= lay.world.x + lay.world.w + 1e-6 && l.y + l.h <= lay.world.y + lay.world.h + 1e-6;
+test('layout: every file placed, inside the city, no overlaps; the city is centred on the world', () => {
   assert.equal(L.leaves.length, files.length);
-  for (const l of L.leaves) { assert.ok(l.x >= -1e-6 && l.y >= -1e-6 && l.x + l.w <= WORLD.w + 1e-6 && l.y + l.h <= WORLD.h + 1e-6); assert.ok(l.r.w > 0 && l.r.h > 0); }
+  for (const l of L.leaves) { assert.ok(inCity(L, l)); assert.ok(l.r.w > 0 && l.r.h > 0); }
+  assert.ok(Math.abs(L.world.x + L.world.w / 2 - WORLD.w / 2) < 1e-6 && Math.abs(L.world.y + L.world.h / 2 - WORLD.h / 2) < 1e-6, 'the scene looks at the middle of the world');
   for (let i = 0; i < L.leaves.length; i++) for (let j = i + 1; j < L.leaves.length; j++) assert.ok(!overlap(L.leaves[i], L.leaves[j]), `${L.leaves[i].path} overlaps ${L.leaves[j].path}`);
 });
 
@@ -22,12 +24,38 @@ test('layout: deterministic and independent of input order', () => {
   assert.equal(key(L), key(shuffled));
 });
 
-test('layout: area is proportional to LOC among siblings', () => {
-  const sibs = L.leaves.filter((l) => l.path.startsWith('packages/core/domain/'));
-  const per = sibs.map((l) => (l.w * l.h) / l.loc);
-  assert.ok(Math.max(...per) / Math.min(...per) < 1.0001, 'cells share one scale');
-  const big = sibs.find((l) => l.name === 'pricing.ts'), small = sibs.find((l) => l.name === 'inventory.ts');
-  assert.ok(big.w * big.h > small.w * small.h);
+test('layout: a building\'s footprint is exactly its lines of code, everywhere, at a bounded aspect ratio', () => {
+  const per = L.leaves.map((l) => (l.r.w * l.r.h) / Math.max(1, l.loc));
+  assert.ok(Math.max(...per) / Math.min(...per) < 1.0001, 'one scale for the whole city, not just for siblings');
+  for (const l of L.leaves) assert.ok(Math.max(l.r.w, l.r.h) / Math.min(l.r.w, l.r.h) <= MAX_ASPECT + 1e-9, `${l.path} is no sliver`);
+  const sibs = L.leaves.filter((l) => l.path.startsWith('packages/core/domain/')), big = sibs.find((l) => l.name === 'pricing.ts'), small = sibs.find((l) => l.name === 'inventory.ts');
+  assert.ok(big.r.w * big.r.h > small.r.w * small.r.h);
+});
+
+test('layout: skinny folders do not make skinny buildings: a tiny file beside a huge one, and a folder with one file', () => {
+  const F = [{ path: 'big/a.ts', loc: 90000 }, ...Array.from({ length: 30 }, (_, i) => ({ path: `big/n/f${i}.ts`, loc: 3 + i })), { path: 'lone/one.ts', loc: 40 }];
+  const lay = buildLayout(F);
+  for (const l of lay.leaves) assert.ok(Math.max(l.r.w, l.r.h) / Math.min(l.r.w, l.r.h) <= MAX_ASPECT + 1e-9, l.path);
+  const lone = lay.leaves.find((l) => l.name === 'one.ts'), a = lay.leaves.find((l) => l.name === 'a.ts');
+  assert.ok(lone.r.w * lone.r.h > 0 && a.r.w * a.r.h / (lone.r.w * lone.r.h) > 2000, 'sizes still follow lines');
+});
+
+test('layout: folders keep their order and their neighbourhood; the dead space is handed back as parks that touch nothing', () => {
+  const lay = buildLayout(files), inside = (p, o) => o.x >= p.x - 1e-6 && o.y >= p.y - 1e-6 && o.x + o.w <= p.x + p.w + 1e-6 && o.y + o.h <= p.y + p.h + 1e-6;
+  for (const l of lay.leaves) { const dir = l.path.split('/').slice(0, -1); if (!dir.length) continue; const plate = lay.plates.filter((p) => l.path.startsWith(p.path + '/')).sort((a, b) => b.depth - a.depth)[0]; assert.ok(plate && inside(plate, l), `${l.path} stands inside its own district`); }
+  assert.ok(lay.parks.length > 0);
+  for (const q of lay.parks) { assert.ok(q.w > 0 && q.h > 0); for (const l of lay.leaves) assert.ok(!overlap(q, l), `a park overlaps ${l.path}`); }
+  for (const q of lay.parks) for (const p of lay.plates) if (p.depth > q.depth) assert.ok(!overlap(q, p) || !inside(p, q) , 'a park does not sit on a deeper district');
+  const names = lay.plates.filter((p) => p.depth === 1).map((p) => p.name), top = [...new Set(lay.plates.filter((p) => p.depth === 1).map((p) => p.path))];
+  assert.equal(names.length, top.length);
+});
+
+test('layout: a deeper folder has its own tint, near its parent\'s, and siblings differ', () => {
+  const lay = buildLayout(files), hueGap = (a, b) => Math.min(Math.abs(a - b), 360 - Math.abs(a - b));
+  const kids = lay.plates.filter((p) => p.depth === 2);
+  assert.ok(kids.length > 2);
+  for (const c of kids) { const parent = lay.plates.find((p) => p.depth === 1 && c.path.startsWith(p.path + '/')); if (parent) assert.ok(hueGap(c.hue, parent.hue) <= 28, `${c.path} stays near its district's colour`); }
+  assert.ok(new Set(lay.plates.filter((p) => p.depth === 2).map((p) => Math.round(p.hue))).size > 1, 'not one colour for everything');
 });
 
 test('layout: single-child folders collapse; unknown repos work', () => {
@@ -111,7 +139,7 @@ test('layout: every file gets a place however many folders there are', () => {
   for (const [files, dirs, depth] of [[500, 100, 2], [3000, 600, 2], [6000, 2000, 2], [2000, 300, 4], [6000, 60, 2], [300, 300, 1], [1000, 1000, 3]]) {
     const F = manyFolders(files, dirs, depth), L = buildLayout(F);
     assert.equal(L.leaves.length, files, `${files} files in ${dirs} folders (depth ${depth}): ${L.leaves.length} placed`);
-    for (const l of L.leaves) { assert.ok(l.r.w > 0 && l.r.h > 0 && Number.isFinite(l.mx + l.my), 'a real footprint'); assert.ok(l.x >= -1e-6 && l.y >= -1e-6 && l.x + l.w <= WORLD.w + 1e-6 && l.y + l.h <= WORLD.h + 1e-6, 'inside the world'); }
+    for (const l of L.leaves) { assert.ok(l.r.w > 0 && l.r.h > 0 && Number.isFinite(l.mx + l.my), 'a real footprint'); assert.ok(inCity(L, l), 'inside the city'); }
   }
 });
 test('layout: tiny folders beside a huge one, and a lone file in a lone folder, are all placed', () => {

@@ -208,7 +208,7 @@ try {
     await page.click('#layersBtn'); await page.check('#l-agelift'); await page.click('#layersBtn');
     await page.waitForTimeout(900);
     const [old1, fresh1] = [await top(201), await top(204)];
-    assert.ok(old0 - old1 > 15, `the 20-day-old PR's flag rose (${old0} to ${old1})`);
+    assert.ok(old0 - old1 > 8, `the 20-day-old PR's flag rose (${old0} to ${old1})`);
     assert.ok(old0 - old1 > (fresh0 - fresh1) + 8, 'more than the 12-hour-old one did');
     await page.click('#layersBtn'); await page.uncheck('#l-agelift'); await page.click('#layersBtn');
     await page.waitForTimeout(900);

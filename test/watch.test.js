@@ -287,6 +287,20 @@ test('removing a rule untracks what only it tracked, and keeps picked and own PR
   } finally { await s.close(); }
 });
 
+test('your own PR can be untracked (stale ones), stays off, is offered again, and can be tracked again', async () => {
+  const s = await bootFeed([raw('#3', 'you', ['c.ts'], { mine: undefined }), raw('#4', 'you', ['d.ts'], { mine: undefined })]);
+  try {
+    assert.deepEqual(await s.live(), ['#3', '#4'], 'yours are tracked by default');
+    assert.equal((await s.post('/api/watch/unpick', { id: '#3' })).ok, true);
+    assert.deepEqual(await s.live(), ['#4']);
+    await s.feedTo([raw('#3', 'you', ['c.ts'], { mine: undefined }), raw('#4', 'you', ['d.ts'], { mine: undefined })]);
+    assert.deepEqual(await s.live(), ['#4'], 'a new feed does not bring it back');
+    assert.deepEqual((await s.snap()).available.map((p) => p.id), ['#3'], 'it is offered in the tracking list');
+    await s.post('/api/watch/pick', { ref: '#3' });
+    assert.deepEqual(await s.live(), ['#3', '#4'], 'tracking it again clears the mute');
+  } finally { await s.close(); }
+});
+
 test('a PR that merged before the rule ever saw it open is not dragged in; one that was open is kept', async () => {
   const s = await bootFeed([raw('#1', 'maya', ['a.ts'])]);
   try {

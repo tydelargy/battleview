@@ -165,3 +165,31 @@ test('city ids are stable and safe', () => {
   assert.equal(cityId({ host: null, owner: 'Org', name: 'Repo' }), 'org--repo'); assert.equal(cityId({ host: 'github.com', owner: 'org', name: 'repo' }), 'org--repo');
   assert.equal(cityId({ host: 'ghe.acme.io', owner: 'org', name: 'repo' }), 'ghe.acme.io--org--repo');
 });
+
+test('a city sync reads details only for what is tracked, runs one at a time, runs again when tracking changes, and says it is loading', async () => {
+  const pr = (n, author, mine) => ({ id: `#${n}`, number: n, title: `PR ${n}`, author, status: 'review_requested', files: [{ path: 'src/f0.ts', add: 1, del: 0 }], mine, adds: 1, dels: 0 });
+  let calls = 0, release; const gate = new Promise((r) => { release = r; }), seen = [];
+  const provider = {
+    tree: async () => ({ files: [{ path: 'src/f0.ts', loc: 10, complexity: 1 }], branch: 'main', warnings: [], estimated: true }),
+    stats: async () => ({ open: 2, mine: 1, needs: 0 }),
+    prs: async (ref, opts = {}) => { calls++; seen.push({ mine: opts.detail(pr(1, 'maya', true)), other: opts.detail(pr(2, 'devon', false)) }); if (calls === 1) await gate; return { prs: [pr(1, 'maya', true), pr(2, 'devon', false)], warnings: [] }; },
+  };
+  const dir = tmp(), hub = createHub({ dataDir: dir, provider, autoSync: true }), info = await hub.listen(0);
+  const get = (p) => fetch(info.url + p).then((r) => r.json()), post = (p, b) => fetch(info.url + p, { method: 'POST', headers: { 'X-Battlemap': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+  const until = async (f) => { for (let i = 0; i < 200 && !(await f()); i++) await new Promise((r) => setTimeout(r, 10)); };
+  try {
+    assert.equal((await (await post('/api/hub/add', { url: 'org/alpha' })).json()).ok, true);
+    const s1 = await get('/r/org--alpha/api/snapshot');
+    assert.equal(s1.city.syncing, true, 'the first look says it is still loading');
+    assert.equal(calls, 1);
+    assert.equal((await post('/r/org--alpha/api/watch/pick', { ref: '#2' })).status, 200);
+    await new Promise((r) => setTimeout(r, 30)); assert.equal(calls, 1, 'tracking while a sync runs does not start a second one at once');
+    release();
+    await until(() => calls === 2 && hub.apps.get('org--alpha').city.syncing === false);
+    assert.equal(calls, 2, 'and it runs once more afterwards');
+    assert.deepEqual(seen, [{ mine: true, other: false }, { mine: true, other: true }], 'details: yours from the start, the picked one once you picked it');
+    const s2 = await get('/r/org--alpha/api/snapshot');
+    assert.equal(s2.city.syncing, false); assert.equal(s2.city.error, null);
+    assert.deepEqual(s2.prs.map((p) => p.id).sort(), ['#1', '#2']);
+  } finally { await hub.close(); }
+});

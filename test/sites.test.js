@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { craneParts, tapeFloor, scaffoldParts, siteParts, lineBands, FLOOR_H, MAX_FLOORS } from '../web/sites.js';
 import { buildLayout } from '../web/layout.js';
+import { coplanarOverlaps } from './coplanar.js';
 import { buildingFor, DEFAULT_STYLE } from '../web/building.js';
 import { planSpires } from '../web/spires.js';
 import { sampleFiles } from '../server/sample.js';
@@ -124,7 +125,6 @@ test('every column in the sample turns into a bounded number of boxes', () => {
 });
 
 // ---- layering: no two surfaces in one plane (CLAUDE.md, "Layering") ----
-import { coplanarOverlaps } from './coplanar.js';
 import { silhouette, roofGear } from '../web/building.js';
 const show = (bad) => bad.slice(0, 3).map((x) => `${x.a.tone || 'wall'}/${x.b.tone || 'wall'} axis ${x.axis} side ${x.side}`).join('; ');
 
@@ -225,4 +225,29 @@ test('the ghost of a file\'s old place: a see-through shell in the building\'s o
   }
   const plain = staleParts({ rect: { x: 0, y: 0, w: 4, h: 3 }, h: 3 }); assert.equal(plain.parts.filter((p) => p.tone === 'ghostShell').length, 1); assert.deepEqual(coplanarOverlaps(plain.parts), [], 'even a tiny, low one');
   assert.ok(plain.parts.every((p) => Number.isFinite(p.x + p.y + p.z + p.w + p.d + p.h)));
+});
+
+// ---- the ground: road bed, districts, lawns and trunks must not share a plane (the flicker rule) ----
+import { groundOf, ROAD_H, plateHeight } from '../web/ground.js';
+test('the ground never z-fights: road bed, districts, lawns and trunks, on a real layout and on a skewed one', () => {
+  const skew = Array.from({ length: 300 }, (_, i) => ({ path: `d${i % 9}/s${i % 4}/f${i}.ts`, loc: 3 + ((i * 7919) % 900) })).concat([{ path: 'big/x.ts', loc: 50000 }]);
+  for (const files of [sampleFiles(), skew]) {
+    const L = buildLayout(files), G = groundOf(L);
+    const plates = L.plates.map((p) => ({ x: p.x + p.w / 2, y: p.y + p.h / 2, w: p.w, d: p.h, z: 0, h: plateHeight(p.depth), plate: p.path }));
+    const trunks = G.trees.map((t) => ({ x: t.x, y: t.y, w: t.tw, d: t.tw, z: t.z, h: t.height * 0.35 }));
+    const bad = coplanarOverlaps([G.roadbed, ...plates, ...G.lawns, ...trunks]).filter((b) => !(b.axis === 2 && b.side === 0));   // faces on the underside (z = 0) are never seen
+    assert.deepEqual(bad.slice(0, 3).map((b) => [b.axis, b.side, b.gap]), [], 'no two visible faces share a plane');
+    assert.ok(ROAD_H < plateHeight(1) - 0.08, 'the road bed is below the lowest district top');
+    for (const t of G.trees) assert.ok(Number.isFinite(t.x + t.y + t.height) && t.height > 0);
+  }
+});
+test('trees are capped however big the city is, and every lawn is dead space the layout gave back', () => {
+  const L = buildLayout(Array.from({ length: 4000 }, (_, i) => ({ path: `a${i % 40}/b${i % 13}/f${i}.ts`, loc: 5 + ((i * 31) % 400) }))), G = groundOf(L);
+  assert.ok(G.trees.length <= 9000, `${G.trees.length} trees`); assert.equal(G.lawns.length, L.parks.length);
+});
+
+test('dead space with no room for a tree is paved, never a bare green slab (it would look like the scaffold of a new file)', () => {
+  const L = buildLayout(sampleFiles()), G = groundOf(L), treesIn = (q) => G.trees.filter((t) => Math.abs(t.x - q.x) <= q.w / 2 && Math.abs(t.y - q.y) <= q.d / 2).length;
+  assert.ok(G.lawns.some((q) => q.plaza), 'this city has some'); assert.ok(G.lawns.some((q) => !q.plaza));
+  for (const q of G.lawns) assert.equal(q.plaza, treesIn(q) === 0, 'grass if and only if it has trees');
 });

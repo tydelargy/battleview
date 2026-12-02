@@ -7,13 +7,27 @@ import { execFile } from 'node:child_process';
 
 import { SKIP } from '../localrepo.js';
 import { needsReason } from '../snapshot.js';
+import { isEnded } from '../watch.js';
 
 export class SyncError extends Error {}
 
 export const FIELDS = ['number', 'title', 'headRefName', 'headRefOid', 'author', 'isDraft', 'reviewDecision', 'statusCheckRollup',
   'createdAt', 'updatedAt', 'url', 'files', 'reviewRequests', 'latestReviews', 'state', 'mergedAt', 'closedAt', 'baseRefName', 'mergeable', 'mergeStateStatus'];
 
-const DETAIL_LIMIT = 100, CHUNK = 20;   // timelines are read twenty PRs to a request; cap how many so a huge repo cannot make a sync crawl
+// Why a "lean" list exists: `gh pr list` asks GitHub for every field of every PR in one GraphQL query, and checks and merge state are the
+// expensive ones (GitHub computes them per PR). On a busy repo that single query takes minutes, or comes back 502. So the lean list leaves
+// them out, and they are read afterwards, twenty PRs to a request, only for the PRs that need them (the ones you track).
+export const HEAVY = ['statusCheckRollup', 'mergeable', 'mergeStateStatus'];
+export const LEAN_FIELDS = FIELDS.filter((f) => !HEAVY.includes(f));
+
+const DETAIL_LIMIT = 100, CHUNK = 20, PARALLEL = 4;   // timelines are read twenty PRs to a request; cap how many so a huge repo cannot make a sync crawl
+
+/** Run `fn` over `items`, at most `n` at a time. Order of completion is free; every call is awaited. */
+export async function pool(items, n, fn) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) await fn(items[next++]); }));
+}
+const chunks = (xs, n) => Array.from({ length: Math.ceil(xs.length / n) }, (_, i) => xs.slice(i * n, i * n + n));
 const FAILING_CONCLUSIONS = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
 
 /** 'failing' | 'pending' | 'passing' | 'none' from the checks and commit statuses on the head commit. Cancelled runs do not count as red. */
@@ -64,6 +78,35 @@ const NODE = `__typename
 export const timelineQuery = (numbers) => `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
 ${numbers.filter(Number.isInteger).map((n) => `  pr${n}: pullRequest(number: ${n}) { timelineItems(last: 100, itemTypes: [${TIMELINE_TYPES}]) { nodes { ${NODE} } } }`).join('\n')}
 } }`;
+
+// ---- checks and merge state, for the PRs that need them ----
+export const checksQuery = (numbers) => `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+${numbers.filter(Number.isInteger).map((n) => `  pr${n}: pullRequest(number: ${n}) { mergeable mergeStateStatus commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } } }`).join('\n')}
+} }`;
+/** GraphQL's answer -> Map(number -> the three heavy fields, shaped as `gh pr list` gives them). A PR the answer lacks is left out. Pure. */
+export function checksFromGraphql(data, numbers) {
+  const out = new Map();
+  for (const n of numbers) {
+    const pr = data?.[`pr${n}`]; if (!pr || !(pr.commits || pr.mergeable)) continue;      // not an answer to this query (or no answer): leave the PR as it was
+    const nodes = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes;
+    out.set(n, { statusCheckRollup: Array.isArray(nodes) ? nodes.filter(Boolean) : [], mergeable: pr.mergeable || 'UNKNOWN', mergeStateStatus: pr.mergeStateStatus || 'UNKNOWN' });
+  }
+  return out;
+}
+/** Fill in the heavy fields of these raw PRs (in place), a few requests at a time. Returns how many it could not read. */
+async function addChecks(raws, { repo, env, gh, exec }) {
+  if (!raws.length) return 0;
+  let owner, name; try { ({ owner, name } = await repoParts(repo, { exec, gh, env })); } catch { return raws.length; }
+  let failed = 0;
+  await pool(chunks(raws, CHUNK), PARALLEL, async (chunk) => {
+    const numbers = chunk.map((p) => p.number);
+    try {
+      const got = checksFromGraphql(JSON.parse(await exec(gh, ['api', 'graphql', '-f', `query=${checksQuery(numbers)}`, '-F', `owner=${owner}`, '-F', `name=${name}`], { env }))?.data?.repository, numbers);
+      for (const p of chunk) { const c = got.get(p.number); if (c) Object.assign(p, c); else failed++; }
+    } catch { failed += chunk.length; }
+  });
+  return failed;
+}
 
 /**
  * Since when has this PR been waiting on us? Exact, from the PR's timeline, or null when the timeline cannot say.
@@ -136,41 +179,42 @@ const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
  * Rejects if the open PRs cannot be fetched, so a cron job never replaces a good feed with a bad one. Trouble with the
  * extras or with finding out who you are only adds a warning.
  */
-export async function fetchGithub({ repo = null, host = null, limit = 500, endedDays = 2, changes = true, gh = 'gh', exec = defaultExec, now = Date.now() } = {}) {
+export async function fetchGithub({ repo = null, host = null, limit = 500, endedDays = 2, changes = true, gh = 'gh', exec = defaultExec, now = Date.now(), lean = false, detail = null } = {}) {
   const env = host ? { GH_HOST: host } : {};
   const warnings = [];
+  const fields = lean ? LEAN_FIELDS : FIELDS;
   const list = async (extra) => {
-    const out = await exec(gh, ['pr', 'list', ...(repo ? ['--repo', repo] : []), '--limit', String(limit), '--json', FIELDS.join(','), ...extra], { env });
+    const out = await exec(gh, ['pr', 'list', ...(repo ? ['--repo', repo] : []), '--limit', String(limit), '--json', fields.join(','), ...extra], { env });
     let json; try { json = JSON.parse(out || '[]'); } catch { throw new SyncError('gh returned something that is not JSON'); }
     if (!Array.isArray(json)) throw new SyncError('gh returned an unexpected shape');
     return json;
   };
 
-  let viewer = null;
-  try { viewer = (await exec(gh, ['api', 'user', '--jq', '.login'], { env })).trim() || null; }
-  catch (e) { warnings.push(`could not tell who you are (${e.message.split('\n')[0]}); "mine" falls back to your identity setting`); }
-
-  const open = await list(['--state', 'open']);
+  // who you are, the open PRs, and the recently ended ones are three independent calls: ask for them together
+  const whoami = exec(gh, ['api', 'user', '--jq', '.login'], { env }).then((t) => ({ viewer: t.trim() || null }), (e) => ({ viewer: null, warning: `could not tell who you are (${e.message.split('\n')[0]}); "mine" falls back to your identity setting` }));
+  const openP = list(['--state', 'open']);
+  const endedP = endedDays > 0
+    ? Promise.all([['merged', 'merged'], ['closed', 'closed']].map(([state, field]) => list(['--state', state, '--search', `${field}:>=${isoDay(now - endedDays * 86400_000)}`]).then((r) => ({ r }), (e) => ({ warning: `could not list recently ${state} PRs (${e.message.split('\n')[0]}); they will show as "closed" when they leave` }))))
+    : Promise.resolve([]);
+  openP.catch(() => {});                                                            // a rejection is reported below, in order, not as an unhandled one
+  const [who, open, endedRes] = await Promise.all([whoami, openP, endedP]);
+  const { viewer } = who;
+  if (who.warning) warnings.push(who.warning);
   const ended = [];
-  if (endedDays > 0) {
-    const since = isoDay(now - endedDays * 86400_000);
-    for (const [state, field] of [['merged', 'merged'], ['closed', 'closed']]) {
-      try { ended.push(...await list(['--state', state, '--search', `${field}:>=${since}`])); }
-      catch (e) { warnings.push(`could not list recently ${state} PRs (${e.message.split('\n')[0]}); they will show as "closed" when they leave`); }
-    }
-  }
+  for (const e of endedRes) { if (e.warning) warnings.push(e.warning); else ended.push(...e.r); }
+
   // "How long has it waited on us?" needs each candidate's timeline, which a list call cannot give. Only the PRs where it
   // matters get a second look (ours, and anyone's in re-review), and one GraphQL request covers twenty of them.
   const waiting = new Map();
   const candidates = open.filter((p) => (viewer && p.author?.login?.toLowerCase() === viewer.toLowerCase()) || prStatus(p) === 're_review');
   const looked = candidates.slice(0, DETAIL_LIMIT);
   if (candidates.length > looked.length) warnings.push(`looked at ${looked.length} of ${candidates.length} PRs for how long they have waited on you; the rest fall back to their last update`);
-  if (looked.length) {
+  const timelines = async () => {
+    if (!looked.length) return;
     let failed = 0;
     try {
       const { owner, name } = await repoParts(repo, { exec, gh, env });
-      for (let i = 0; i < looked.length; i += CHUNK) {
-        const chunk = looked.slice(i, i + CHUNK);
+      await pool(chunks(looked, CHUNK), PARALLEL, async (chunk) => {
         try {
           const out = JSON.parse(await exec(gh, ['api', 'graphql', '-f', `query=${timelineQuery(chunk.map((p) => p.number))}`, '-F', `owner=${owner}`, '-F', `name=${name}`], { env }));
           const repoData = out?.data?.repository;
@@ -183,13 +227,27 @@ export async function fetchGithub({ repo = null, host = null, limit = 500, ended
             if (since) waiting.set(p.number, since);
           }
         } catch { failed += chunk.length; }
-      }
+      });
     } catch { failed = looked.length; }
     if (failed) warnings.push(`could not read the timeline of ${failed} PR${failed > 1 ? 's' : ''}; their "waiting since" falls back to the last update`);
-  }
+  };
+  // A lean list has no checks or merge state. Read them for the PRs `detail` picks (the ones you track), at the same time as the timelines.
+  const checks = async () => {
+    if (!lean || !detail) return;
+    const want = open.filter((p) => detail(normalisePR(p, { viewer })));
+    const failed = await addChecks(want, { repo, env, gh, exec });
+    if (failed) warnings.push(`could not read checks for ${failed} PR${failed > 1 ? 's' : ''}; they show without CI status`);
+  };
+  const [tl, ck] = await Promise.allSettled([timelines(), checks()]);
+  for (const r of [tl, ck]) if (r.status === 'rejected') throw r.reason;
   const seen = new Set(open.map((p) => p.number));
   const prs = [...open, ...ended.filter((p) => !seen.has(p.number))].map((p) => normalisePR(p, { viewer, waitingSince: waiting.get(p.number) ?? null }));
-  if (changes) { warnings.push(...await addFileChanges(prs, { repo, host, gh, exec }), ...await addBehind(prs, { repo, host, gh, exec }), ...await addSince(prs, { repo, host, gh, exec })); }
+  if (changes) {
+    // what each file did, how far behind, and what the target changed are only drawn for tracked PRs, so a lean sync reads them for those alone
+    const drawn = lean && detail ? prs.filter((p) => !isEnded(p) && detail(p)) : prs;
+    const [fc, bh] = await Promise.all([addFileChanges(drawn, { repo, host, gh, exec }), addBehind(drawn, { repo, host, gh, exec })]);   // independent of each other
+    warnings.push(...fc, ...bh, ...await addSince(drawn, { repo, host, gh, exec }));                                                      // needs how far behind each one is
+  }
   return { prs, viewer, warnings, counts: { open: open.length, ended: prs.length - open.length } };
 }
 
@@ -224,8 +282,8 @@ export async function addFileChanges(prs, { repo, host = null, gh = 'gh', exec =
   if (!looked.length) return warnings;
   let owner, name; try { ({ owner, name } = await repoParts(repo, { exec, gh, env })); } catch (e) { return [...warnings, `could not read file changes: ${e.message.split('\n')[0]}`]; }
   let failed = 0;
-  for (let i = 0; i < looked.length; i += CHUNK) {
-    const chunk = looked.slice(i, i + CHUNK), numbers = chunk.map((p) => p.number);
+  await pool(chunks(looked, CHUNK), PARALLEL, async (chunk) => {
+    const numbers = chunk.map((p) => p.number);
     try {
       const out = JSON.parse(await exec(gh, ['api', 'graphql', '-f', `query=${changesQuery(numbers)}`, '-F', `owner=${owner}`, '-F', `name=${name}`], { env }));
       const { out: byPr, renamers } = changesFromGraphql(out?.data?.repository, numbers);
@@ -236,7 +294,7 @@ export async function addFileChanges(prs, { repo, host = null, gh = 'gh', exec =
         catch { failed++; }
       }
     } catch { failed += chunk.length; }
-  }
+  });
   if (failed) warnings.push(`could not read file changes for ${failed} PR${failed > 1 ? 's' : ''}; their new, removed and moved files show as plain changes`);
   return warnings;
 }
@@ -259,14 +317,14 @@ export async function addBehind(prs, { repo, host = null, gh = 'gh', exec = defa
   if (!looked.length) return warnings;
   let owner, name; try { ({ owner, name } = await repoParts(repo, { exec, gh, env })); } catch (e) { return [...warnings, `could not read how far PRs are behind: ${e.message.split('\n')[0]}`]; }
   let failed = 0;
-  for (let i = 0; i < looked.length; i += CHUNK) {
-    const chunk = looked.slice(i, i + CHUNK), args = ['api', 'graphql', '-f', `query=${behindQuery(chunk.length)}`, '-f', `owner=${owner}`, '-f', `name=${name}`];
+  await pool(chunks(looked, CHUNK), PARALLEL, async (chunk) => {
+    const args = ['api', 'graphql', '-f', `query=${behindQuery(chunk.length)}`, '-f', `owner=${owner}`, '-f', `name=${name}`];
     chunk.forEach((p, j) => args.push('-f', `b${j}=refs/heads/${p.base.ref}`, '-f', `h${j}=${p.headSha}`));
     try {
       const counts = behindFromGraphql(JSON.parse(await exec(gh, args, { env }))?.data?.repository, chunk.length);
       chunk.forEach((p, j) => { if (counts[j] != null) p.base.behind = counts[j]; });
     } catch { failed += chunk.length; }
-  }
+  });
   if (failed) warnings.push(`could not read how far ${failed} PR${failed > 1 ? 's' : ''} are behind their target`);
   return warnings;
 }
@@ -367,9 +425,11 @@ export async function fetchPRStats({ repo, host = null, gh = 'gh', exec = defaul
   const h = host || ref.host, env = h && h !== 'github.com' ? { GH_HOST: h } : {};
   let viewer = null;
   try { viewer = (await exec(gh, ['api', 'user', '--jq', '.login'], { env })).trim() || null; } catch { /* mine stays 0 */ }
-  const fields = FIELDS.filter((f) => f !== 'files');                      // the files are what makes a PR list slow, and the counts do not need them
+  const fields = LEAN_FIELDS.filter((f) => f !== 'files');                 // the files, checks and merge state are what make a PR list slow, and the counts mostly do not need them
   const raw = JSON.parse(await exec(gh, ['pr', 'list', '--repo', `${ref.owner}/${ref.name}`, '--state', 'open', '--limit', String(limit), '--json', fields.join(',')], { env }) || '[]');
   if (!Array.isArray(raw)) throw new SyncError('gh returned an unexpected shape');
+  // ...except for your own PRs: "your CI is red" and "approved and green" are what make one need you, so those few read their checks
+  if (viewer) await addChecks(raw.filter((p) => p.author?.login?.toLowerCase() === viewer.toLowerCase()), { repo: `${ref.owner}/${ref.name}`, env, gh, exec });
   const prs = raw.map((p) => normalisePR({ ...p, files: [] }, { viewer }));
   return { open: prs.length, mine: prs.filter((p) => p.mine).length, needs: prs.filter((p) => needsReason(p)).length, viewer, capped: raw.length >= limit };
 }

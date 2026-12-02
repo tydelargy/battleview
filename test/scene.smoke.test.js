@@ -33,7 +33,7 @@ export class PlaneGeometry {} export class GridHelper { constructor(){this.posit
 export class BoxGeometry { translate(){return this} clone(){return new BoxGeometry()} setAttribute(n,a){(this.attrs ||= {})[n]=a} }
 export class InstancedBufferAttribute { constructor(a,n){this.array=a;this.itemSize=n} setUsage(){} } export class ConeGeometry { translate(){return this} rotateY(){return this} }
 export class MeshStandardMaterial { constructor(o){Object.assign(this,o)} }
-export class Mesh { constructor(g,m){this.geometry=g;this.material=m;this.rotation={};this.position=new Vector3()} }
+export class Mesh { constructor(g,m){this.geometry=g;this.material=m;this.rotation={};this.position=new Vector3();this.scale=new Vector3()} }
 export class InstancedMesh { constructor(g,m,cap){ this.geometry=g;this.material=m;this.cap=cap;this.count=0;this.mats=[];this.cols=[];this.instanceColor=null;this.instanceMatrix={setUsage(){}};this.userData={}; (globalThis.__meshes ||= []).push(this) }
   setMatrixAt(i,m){ if(i>=this.cap) throw new Error('instance index '+i+' beyond capacity '+this.cap); this.mats[i]=m }
   setColorAt(i,c){ if(i>=this.cap) throw new Error('color index beyond capacity'); this.instanceColor ||= {}; this.cols[i]=c }
@@ -56,7 +56,7 @@ test('scene wiring with a stand-in three', async () => {
   const tdir = path.join(dir, 'node_modules/three'); fs.mkdirSync(path.join(tdir, 'examples/jsm/controls'), { recursive: true });
   fs.writeFileSync(path.join(tdir, 'package.json'), JSON.stringify({ name: 'three', type: 'module', exports: { '.': './index.js', './addons/*': './examples/jsm/*' } }));
   fs.writeFileSync(path.join(tdir, 'index.js'), FAKE_THREE); fs.writeFileSync(path.join(tdir, 'examples/jsm/controls/OrbitControls.js'), FAKE_ORBIT);
-  fs.mkdirSync(path.join(dir, 'web')); for (const f of ['scene.js', 'layout.js', 'spires.js', 'filters.js', 'building.js', 'sites.js', 'changes.js', 'placement.js', 'baseview.js']) fs.copyFileSync(path.join(import.meta.dirname, '../web', f), path.join(dir, 'web', f));
+  fs.mkdirSync(path.join(dir, 'web')); for (const f of ['scene.js', 'layout.js', 'ground.js', 'spires.js', 'filters.js', 'building.js', 'sites.js', 'changes.js', 'placement.js', 'baseview.js']) fs.copyFileSync(path.join(import.meta.dirname, '../web', f), path.join(dir, 'web', f));
   fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
 
   const frames = []; globalThis.requestAnimationFrame = (f) => { frames.push(f); return frames.length; };
@@ -70,9 +70,11 @@ test('scene wiring with a stand-in three', async () => {
   const { prs } = normalisePRs(samplePRs());
   const files = sampleFiles();
   sc.setFiles(files); sc.setStyle({ mode: 'plain' });
-  const meshes = () => { const m = globalThis.__meshes.filter((x) => !x.disposed); return m; };
+  const meshes = () => globalThis.__meshes.filter((x) => !x.disposed && !x.userData?.scenery);       // the map's own geometry: not the road bed, lawns and trees
   const count = (geo, glass) => meshes().filter((m) => m.geometry.constructor.name === geo && !!m.material.transparent === glass).reduce((a, m) => a + m.count, 0);
   assert.equal(sc.info().buildings, files.length);
+  const scenery = globalThis.__meshes.filter((x) => !x.disposed && x.userData?.scenery), crowns = scenery.filter((m) => m.geometry.constructor.name === 'ConeGeometry').reduce((a, m) => a + m.count, 0);
+  assert.ok(crowns > 0 && crowns <= 9000, `trees stand on the lawns (${crowns})`); assert.ok(scenery.some((m) => m.count === 1), 'one road bed under the city');
 
   sc.setPRs(prs, { mode: 'sqrt', focusId: null, visible: null, fog: true, statusColors: { ci_failing: '#f00' } });
   await run(4);
